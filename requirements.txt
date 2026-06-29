@@ -1,18 +1,18 @@
-# Core ML stack
-torch>=2.1.0
+# Core ML
+torch>=2.0.0
 transformers>=4.40.0
+trl>=0.8.0
+peft>=0.10.0
 datasets>=2.18.0
 accelerate>=0.27.0
 
-# RLHF / PEFT
-trl>=0.8.6
-peft>=0.10.0
+# Experiment tracking
+wandb>=0.16.0
 
-# Quantization
-bitsandbytes>=0.43.0
-
-# Config parsing
+# Environment & config
+python-dotenv>=1.0.0
 pyyaml>=6.0
 
-# Experiment tracking (optional — set report_to: "wandb" in training_config.yaml)
-# wandb>=0.17.0
+# Utilities
+numpy>=1.24.0
+huggingface-hub>=0.22.0
