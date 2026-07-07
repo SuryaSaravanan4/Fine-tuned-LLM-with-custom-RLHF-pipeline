@@ -72,20 +72,40 @@ reward:
   save_steps: 200
   report_to: "none"
 
-# ── Stage 3: PPO (planned) ────────────────────────────────────────────────────
+# ── Stage 3: PPO ──────────────────────────────────────────────────────────────
+# Field names match trl.experimental.ppo.PPOConfig (TRL's PPOTrainer lives under
+# the experimental namespace as of current TRL versions).
 ppo:
+  sft_model_path: "./sft_model"
+  reward_model_path: "./reward_model"
   output_dir: "./ppo_model"
   # PPO-specific knobs — tune carefully; PPO is sensitive to all of these
   learning_rate: 1.0e-5
-  ppo_epochs: 4                    # inner optimisation steps per batch of rollouts
-  mini_batch_size: 1
-  batch_size: 8
+  num_ppo_epochs: 4                # inner optimisation steps per batch of rollouts
+  num_mini_batches: 1
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  total_episodes: 10000            # total prompts sampled over the whole run
   gamma: 1.0                       # discount factor (1.0 = no discounting for text)
   lam: 0.95                        # GAE lambda
-  clip_range: 0.2                  # PPO clip epsilon
+  cliprange: 0.2                   # PPO policy clip epsilon
+  cliprange_value: 0.2             # value-function clip epsilon
   vf_coef: 0.1                     # value-function loss coefficient
-  kl_penalty: "kl"                 # "kl" or "abs" — penalise drift from SFT policy
-  init_kl_coef: 0.2               # starting KL coefficient (adaptive controller adjusts)
-  target_kl: 6.0                   # target KL divergence per update step
-  max_new_tokens: 128              # max tokens generated per PPO rollout
-  report_to: "none"
+  kl_coef: 0.2                     # KL penalty coefficient — penalises drift from the ref (SFT) policy
+  response_length: 128             # max tokens generated per PPO rollout
+  temperature: 0.7                 # rollout sampling temperature
+  missing_eos_penalty: 1.0         # penalty when a completion doesn't end with EOS
+  local_rollout_forward_batch_size: 2
+  report_to: "wandb"                # scripts fall back to "none" if WANDB_API_KEY isn't set
+
+# ── Stage 4: Evaluation ───────────────────────────────────────────────────────
+eval:
+  baseline_model: "meta-llama/Llama-3.2-3B"
+  candidate_model: "./ppo_model"
+  reward_model_path: "./reward_model"
+  tokenizer_path: "./sft_model"
+  eval_split: "test[:200]"
+  num_eval_prompts: 200
+  max_new_tokens: 128
+  eval_batch_size: 4
+  output_file: "./eval_results.jsonl"

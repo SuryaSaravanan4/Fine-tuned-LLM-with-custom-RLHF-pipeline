@@ -14,7 +14,7 @@ Usage:
 This script is Stage 2 of the RLHF pipeline:
     Stage 1 (SFT)          → fine-tuned-llm-rlhf.ipynb
     Stage 2 (Reward Model) → reward_model.py          ← this file
-    Stage 3 (PPO)          → ppo_alignment.py         (coming)
+    Stage 3 (PPO)          → ppo_alignment.py
 """
 
 import argparse
@@ -25,6 +25,8 @@ from typing import Optional
 
 import torch
 from datasets import load_dataset
+from dotenv import load_dotenv
+from huggingface_hub import login
 from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
 from transformers import (
     AutoModelForSequenceClassification,
@@ -32,6 +34,14 @@ from transformers import (
     BitsAndBytesConfig,
 )
 from trl import RewardConfig, RewardTrainer
+
+load_dotenv()
+
+# NOTE: RewardTrainer natively accepts raw "chosen"/"rejected" text columns and
+# tokenizes them itself (see https://huggingface.co/docs/trl/main/en/reward_trainer).
+# An older TRL API required manually pre-tokenized input_ids_chosen/input_ids_rejected
+# columns; that preprocessing has been removed since the current RewardTrainer no
+# longer recognizes those column names.
 
 
 # ---------------------------------------------------------------------------
@@ -76,54 +86,18 @@ class RewardModelConfig:
 # Data preprocessing
 # ---------------------------------------------------------------------------
 
-def preprocess_reward_data(tokenizer, max_length: int):
+def load_and_prepare_dataset(cfg: RewardModelConfig):
     """
-    Returns a preprocessing function for the HH-RLHF chosen/rejected format.
+    Load HH-RLHF and return train/eval splits with raw "chosen"/"rejected" text.
 
     The reward model is trained with a pairwise ranking loss:
         loss = -log(sigmoid(r_chosen - r_rejected))
 
-    where r_chosen and r_rejected are the scalar reward scores output by the model.
-    TRL's RewardTrainer expects the tokenized chosen and rejected sequences as
-    input_ids_chosen, attention_mask_chosen, input_ids_rejected, attention_mask_rejected.
+    RewardTrainer tokenizes the "chosen"/"rejected" columns itself; truncation is
+    controlled by RewardConfig.max_length.
     """
-
-    def preprocess(example):
-        chosen_enc = tokenizer(
-            example["chosen"],
-            truncation=True,
-            max_length=max_length,
-            padding="max_length",
-        )
-        rejected_enc = tokenizer(
-            example["rejected"],
-            truncation=True,
-            max_length=max_length,
-            padding="max_length",
-        )
-        return {
-            "input_ids_chosen": chosen_enc["input_ids"],
-            "attention_mask_chosen": chosen_enc["attention_mask"],
-            "input_ids_rejected": rejected_enc["input_ids"],
-            "attention_mask_rejected": rejected_enc["attention_mask"],
-        }
-
-    return preprocess
-
-
-def load_and_prepare_dataset(tokenizer, cfg: RewardModelConfig):
-    """Load HH-RLHF and return tokenized train/eval splits."""
     train_dataset = load_dataset(cfg.dataset_name, split=cfg.train_split)
     eval_dataset = load_dataset(cfg.dataset_name, split=cfg.eval_split)
-
-    preprocess = preprocess_reward_data(tokenizer, cfg.max_length)
-
-    train_dataset = train_dataset.map(
-        preprocess, batched=False, remove_columns=train_dataset.column_names
-    )
-    eval_dataset = eval_dataset.map(
-        preprocess, batched=False, remove_columns=eval_dataset.column_names
-    )
 
     print(f"Train examples: {len(train_dataset)}, Eval examples: {len(eval_dataset)}")
     return train_dataset, eval_dataset
@@ -172,6 +146,9 @@ def build_reward_model(cfg: RewardModelConfig):
         bias="none",
         task_type=TaskType.SEQ_CLS,
         target_modules=cfg.lora_target_modules,
+        # The classification head is randomly initialized and must be fully
+        # trained (not LoRA-adapted) to produce meaningful reward scores.
+        modules_to_save=["score"],
     )
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
@@ -187,6 +164,10 @@ def train(cfg: RewardModelConfig):
     """Full reward model training loop."""
     os.makedirs(cfg.output_dir, exist_ok=True)
 
+    hf_token = os.environ.get("HUGGINGFACE_TOKEN")
+    if hf_token:
+        login(token=hf_token)
+
     # Free any stale GPU memory before loading the model
     gc.collect()
     if torch.cuda.is_available():
@@ -195,8 +176,8 @@ def train(cfg: RewardModelConfig):
     print(f"Building reward model from {cfg.base_model}...")
     model, tokenizer = build_reward_model(cfg)
 
-    print("Loading and preprocessing dataset...")
-    train_dataset, eval_dataset = load_and_prepare_dataset(tokenizer, cfg)
+    print("Loading dataset...")
+    train_dataset, eval_dataset = load_and_prepare_dataset(cfg)
 
     reward_config = RewardConfig(
         output_dir=cfg.output_dir,
@@ -213,9 +194,8 @@ def train(cfg: RewardModelConfig):
         gradient_checkpointing=cfg.gradient_checkpointing,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         optim="paged_adamw_8bit",
-        report_to="none",
+        report_to="wandb" if os.environ.get("WANDB_API_KEY") else "none",
         max_length=cfg.max_length,
-        remove_unused_columns=False,
     )
 
     trainer = RewardTrainer(
@@ -250,8 +230,16 @@ def parse_args() -> RewardModelConfig:
     parser.add_argument("--eval_split", default=cfg.eval_split)
     parser.add_argument("--max_length", type=int, default=cfg.max_length)
     parser.add_argument("--num_train_epochs", type=int, default=cfg.num_train_epochs)
-    parser.add_argument("--per_device_train_batch_size", type=int, default=cfg.per_device_train_batch_size)
-    parser.add_argument("--gradient_accumulation_steps", type=int, default=cfg.gradient_accumulation_steps)
+    parser.add_argument(
+        "--per_device_train_batch_size",
+        type=int,
+        default=cfg.per_device_train_batch_size,
+    )
+    parser.add_argument(
+        "--gradient_accumulation_steps",
+        type=int,
+        default=cfg.gradient_accumulation_steps,
+    )
     parser.add_argument("--learning_rate", type=float, default=cfg.learning_rate)
     parser.add_argument("--lora_r", type=int, default=cfg.lora_r)
     parser.add_argument("--lora_alpha", type=int, default=cfg.lora_alpha)
